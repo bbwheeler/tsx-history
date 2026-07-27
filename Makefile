@@ -42,7 +42,7 @@ quadlet-install:
 	systemctl --user daemon-reload
 
 quadlet-build:
-	podman build --no-cache -t localhost/tsx-history:latest .
+	podman build --no-cache -f Containerfile -t localhost/tsx-history:latest ..
 
 quadlet-enable: quadlet-build
 	systemctl --user daemon-reload

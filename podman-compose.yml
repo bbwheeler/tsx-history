@@ -1,0 +1,9 @@
+services:
+  tsx-history:
+    build:
+      context: .
+      dockerfile: Containerfile
+    env_file: .env.podman
+    ports:
+      - "50053:50053"
+    restart: unless-stopped

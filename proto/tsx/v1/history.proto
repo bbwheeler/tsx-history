@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package tsx.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/example/tsx-history/gen/tsx/v1;tsxv1";
+
+message StockSnapshot {
+  string symbol = 1;
+  string company_name = 2;
+  string exchange = 3;
+  string currency = 4;
+  double financials = 5;
+  double sentiment = 6;
+  double leadership = 7;
+  double type_sentiment = 8;
+  google.protobuf.Timestamp evaluated_at = 9;
+  google.protobuf.Timestamp recorded_at = 10;
+}
+
+message GetStockAtTimeRequest {
+  string symbol = 1;
+  google.protobuf.Timestamp timestamp = 2;
+}
+
+message GetStockAtTimeResponse {
+  StockSnapshot snapshot = 1;
+}
+
+message GetStockHistoryRequest {
+  string symbol = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+}
+
+message GetStockHistoryResponse {
+  repeated StockSnapshot snapshots = 1;
+  string next_page_token = 2;
+  int32 total_count = 3;
+}
+
+message ListLatestStocksRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListLatestStocksResponse {
+  repeated StockSnapshot snapshots = 1;
+  string next_page_token = 2;
+  int32 total_count = 3;
+}
+
+service HistoryService {
+  // GetStockAtTime returns the most recent snapshot for a symbol that
+  // was recorded at or before the given timestamp.
+  // Returns NOT_FOUND if no snapshot exists for the symbol.
+  rpc GetStockAtTime(GetStockAtTimeRequest) returns (GetStockAtTimeResponse);
+
+  // GetStockHistory returns paginated snapshots for a symbol, ordered
+  // by recorded_at descending (newest first).
+  rpc GetStockHistory(GetStockHistoryRequest) returns (GetStockHistoryResponse);
+
+  // ListLatestStocks returns the most recent snapshot for each tracked
+  // stock, ordered by symbol ascending with cursor-based pagination.
+  rpc ListLatestStocks(ListLatestStocksRequest) returns (ListLatestStocksResponse);
+}

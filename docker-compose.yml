@@ -1,0 +1,74 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-tsx_history}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  tsx-tracker:
+    image: localhost/tsx-tracker:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GRPC_PORT: "50051"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_NAME: tsx_tracker
+      DB_SSLMODE: disable
+      REFRESH_CHECK_INTERVAL: 24h
+    ports:
+      - "50051:50051"
+
+  tsx-evaluator:
+    image: localhost/tsx-evaluator:latest
+    depends_on:
+      - tsx-tracker
+    environment:
+      GRPC_PORT: "50052"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_NAME: tsx_evaluator
+      DB_SSLMODE: disable
+      TRACKER_ADDR: tsx-tracker:50051
+      EVAL_INTERVAL: 8h
+      EVAL_BATCH_SIZE: 1
+      LLM_BASE_URL: http://host.docker.internal:11434
+      LLM_MODEL: llama3
+      LLM_TIMEOUT: 30m
+    ports:
+      - "50052:50052"
+
+  tsx-history:
+    build: .
+    depends_on:
+      - tsx-tracker
+      - tsx-evaluator
+    environment:
+      GRPC_PORT: "50053"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_NAME: tsx_history
+      DB_SSLMODE: disable
+      TRACKER_ADDR: tsx-tracker:50051
+      EVALUATOR_ADDR: tsx-evaluator:50052
+      SYNC_INTERVAL: 1h
+    ports:
+      - "50053:50053"
+
+volumes:
+  pgdata:

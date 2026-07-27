@@ -1,0 +1,4 @@
+[Build]
+File=%h/tsx-history/Containerfile
+SetWorkingDirectory=%h/tsx-history
+ImageTag=localhost/tsx-history:latest

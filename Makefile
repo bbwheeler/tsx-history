@@ -1,0 +1,49 @@
+.PHONY: proto proto-protoc tidy run build docker-up docker-down podman-up podman-down podman-build quadlet-install quadlet-build quadlet-enable
+
+proto:
+	buf generate
+
+proto-protoc:
+	protoc \
+		--go_out=gen --go_opt=paths=source_relative \
+		--go-grpc_out=gen --go-grpc_opt=paths=source_relative,require_unimplemented_servers=false \
+		-I proto proto/tsx/v1/history.proto
+
+tidy:
+	go mod tidy
+
+build: proto
+	go build -o bin/tsx-history ./cmd/server
+
+run: proto
+	go run ./cmd/server
+
+docker-up:
+	docker compose up --build
+
+docker-down:
+	docker compose down -v
+
+podman-build:
+	podman-compose -f podman-compose.yml build
+
+podman-up:
+	podman-compose -f podman-compose.yml up -d
+
+podman-down:
+	podman-compose -f podman-compose.yml down
+
+quadlet-install:
+	mkdir -p ~/.config/containers/systemd
+	mkdir -p ~/.config/tsx-history
+	cp deploy/quadlet/tsx-history-rootless.container ~/.config/containers/systemd/tsx-history.container
+	cp -n .env.podman ~/.config/tsx-history/.env.podman 2>/dev/null || true
+	chmod 600 ~/.config/tsx-history/.env.podman
+	systemctl --user daemon-reload
+
+quadlet-build:
+	podman build --no-cache -t localhost/tsx-history:latest .
+
+quadlet-enable: quadlet-build
+	systemctl --user daemon-reload
+	systemctl --user start tsx-history.service

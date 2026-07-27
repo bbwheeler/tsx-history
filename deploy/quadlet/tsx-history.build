@@ -1,0 +1,3 @@
+[Build]
+Containerfile=/opt/tsx-history/Containerfile
+Image=localhost/tsx-history:latest

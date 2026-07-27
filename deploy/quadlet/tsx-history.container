@@ -1,0 +1,14 @@
+[Container]
+Image=localhost/tsx-history:latest
+PublishPort=50053:50053
+EnvironmentFile=/etc/tsx-history/.env.podman
+PodmanArgs=--read-only
+PodmanArgs=--tmpfs=/tmp:rw,noexec,nosuid,size=64m
+AutoUpdate=local
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

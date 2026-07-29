@@ -1,8 +1,10 @@
 .PHONY: proto proto-protoc tidy run build docker-up docker-down podman-up podman-down podman-build quadlet-install quadlet-build quadlet-enable
 
+# Preferred: generate gRPC/protobuf Go code with buf (https://buf.build).
 proto:
 	buf generate
 
+# Fallback: generate with local protoc + protoc-gen-go + protoc-gen-go-grpc.
 proto-protoc:
 	protoc \
 		--go_out=gen --go_opt=paths=source_relative \
@@ -24,14 +26,14 @@ docker-up:
 docker-down:
 	docker compose down -v
 
-podman-build:
-	podman-compose -f podman-compose.yml build
-
 podman-up:
 	podman-compose -f podman-compose.yml up -d
 
 podman-down:
 	podman-compose -f podman-compose.yml down
+
+podman-build:
+	podman-compose -v=podman-compose.yml build
 
 quadlet-install:
 	mkdir -p ~/.config/containers/systemd
@@ -42,8 +44,9 @@ quadlet-install:
 	systemctl --user daemon-reload
 
 quadlet-build:
-	podman build --no-cache -f Containerfile -t localhost/tsx-history:latest ..
+	podman build --no-cache -f Containerfile -t localhost/tsx-history:latest .
 
 quadlet-enable: quadlet-build
 	systemctl --user daemon-reload
 	systemctl --user start tsx-history.service
+

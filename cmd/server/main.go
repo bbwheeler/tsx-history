@@ -1,5 +1,5 @@
 // Command tsx-history runs a service that keeps historical snapshots of
-// TSX-listed stocks (company info + evaluator scores) in PostgreSQL,
+// stock market data (company info + evaluator scores) in PostgreSQL,
 // and exposes them over gRPC.
 package main
 

@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS stock_snapshots (
     id              BIGSERIAL PRIMARY KEY,
     symbol          TEXT NOT NULL,
     company_name    TEXT NOT NULL,
-    exchange        TEXT NOT NULL DEFAULT 'TSX',
+    exchange        TEXT NOT NULL,
     currency        TEXT NOT NULL DEFAULT 'CAD',
     financials      DOUBLE PRECISION,
     sentiment       DOUBLE PRECISION,

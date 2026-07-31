@@ -1,6 +1,6 @@
 // Package syncer runs a background loop that keeps stock history
-// snapshots up to date by fetching data from tsx-tracker and
-// tsx-evaluator.
+// snapshots up to date by fetching data from the tracker and
+// evaluator services.
 package syncer
 
 import (

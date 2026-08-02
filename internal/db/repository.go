@@ -206,10 +206,11 @@ func (r *Repository) LatestSymbolCount(ctx context.Context) (int, error) {
 	return n, err
 }
 
+// TrackedByExchange returns all distinct symbols grouped by exchange.
 // AllTrackedSymbols returns all distinct symbols that have snapshots.
 func (r *Repository) AllTrackedSymbols(ctx context.Context) ([]string, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT DISTINCT upper(symbol) FROM stock_snapshots`,
+		`SELECT symbol FROM stock_snapshots GROUP BY symbol`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query tracked symbols: %w", err)
@@ -224,6 +225,97 @@ func (r *Repository) AllTrackedSymbols(ctx context.Context) ([]string, error) {
 		symbols = append(symbols, s)
 	}
 	return symbols, rows.Err()
+}
+
+// DeleteByExchange deletes all snapshots for the given exchange.
+func (r *Repository) DeleteByExchange(ctx context.Context, exchange string) (int64, error) {
+	n, err := r.pool.Exec(ctx, `DELETE FROM stock_snapshots WHERE upper(exchange) = upper($1)`, exchange)
+	if err != nil {
+		return 0, fmt.Errorf("delete by exchange: %w", err)
+	}
+	return n.RowsAffected(), nil
+}
+
+// RankStocks returns the latest snapshot per symbol for a given exchange,
+// ranked by the provided score dimension (desc), then filtered to top N.
+type ByScore string
+
+const (
+	ByFinancials   ByScore = "financials"
+	BySentiment    ByScore = "sentiment"
+	ByLeadership   ByScore = "leadership"
+	ByTypeSentiment ByScore = "type_sentiment"
+)
+
+// RankStocksResults is the set of latest snapshots ranked by a score dimension.
+type RankStocksResults struct {
+	Snapshots []db.StockSnapshot
+	TotalCount int
+}
+
+func (r *Repository) RankStocks(ctx context.Context, exchange string, scoreBy ByScore, pageSize int, pageToken string) (*RankStocksResults, error) {
+	scoreCol := ""
+	switch scoreBy {
+	case "":
+		scoreCol = "financials"
+	default:
+		scoreCol = string(scoreBy)
+	}
+
+	query := `SELECT DISTINCT ON (upper(symbol))
+		id, symbol, company_name, exchange, currency,
+		financials, sentiment, leadership, type_sentiment, evaluated_at, recorded_at
+		FROM stock_snapshots`
+	var args []any
+	if exchange != "" {
+		query += ` WHERE upper(exchange) = upper($1)`
+		args = append(args, exchange)
+	}
+
+	qs := fmt.Sprintf(` ORDER BY upper(symbol) ASC, %s DESC NULLS LAST`, scoreCol)
+	query += qs
+	query += fmt.Sprintf(` LIMIT $%d`, len(args)+1)
+	args = append(args, pageSize)
+
+	if pageToken != "" {
+		query += ` AND upper(symbol) > upper($` + fmt.Sprintf("%d", len(args)+1) + `)`
+		args = append(args, pageToken)
+	}
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("rank stocks: %w", err)
+	}
+	defer rows.Close()
+
+	var snapshots []db.StockSnapshot
+	for rows.Next() {
+		s, err := scanSnapshotRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		snapshots = append(snapshots, *s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rank stocks: %w", err)
+	}
+
+	countQuery := `SELECT count(DISTINCT upper(symbol)) FROM stock_snapshots`
+	countArgs := []any{}
+	if exchange != "" {
+		countQuery += ` WHERE upper(exchange) = upper($1)`
+		countArgs = append(countArgs, exchange)
+	}
+	var totalCount int
+	err = r.pool.QueryRow(ctx, countQuery, countArgs...).Scan(&totalCount)
+	if err != nil {
+		return nil, fmt.Errorf("rank stocks count: %w", err)
+	}
+
+	return &RankStocksResults{
+		Snapshots:  snapshots,
+		TotalCount: totalCount,
+	}, nil
 }
 
 // DeleteBySymbols deletes all snapshots for the given symbols.

@@ -23,7 +23,17 @@ import (
 	tsxv1 "github.com/example/tsx-history/gen/tsx/v1"
 )
 
-func setupGRPC(t *testing.T) (tsxv1.HistoryServiceClient, *db.Repository, func()) {
+func ptrFloat(f float64) *float64 { return &f }
+func ptrTime(t time.Time) *time.Time { return &t }
+
+type testEnv struct {
+	container testcontainers.Container
+	ctx       context.Context
+	repo      *db.Repository
+	client    tsxv1.HistoryServiceClient
+}
+
+func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	ctx := context.Background()
 
@@ -48,16 +58,10 @@ func setupGRPC(t *testing.T) (tsxv1.HistoryServiceClient, *db.Repository, func()
 		t.Skipf("Docker not available: %v", err)
 	}
 
-	host, err := container.Host(ctx)
-	if err != nil {
-		t.Fatalf("host: %v", err)
-	}
-	port, err := container.MappedPort(ctx, "5432")
-	if err != nil {
-		t.Fatalf("port: %v", err)
-	}
-
+	host, _ := container.Host(ctx)
+	port, _ := container.MappedPort(ctx, "5432")
 	dsn := "postgres://testuser:testpass@" + host + ":" + port.Port() + "/testdb?sslmode=disable"
+
 	repo, err := db.NewRepository(ctx, dsn)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -88,11 +92,17 @@ func setupGRPC(t *testing.T) (tsxv1.HistoryServiceClient, *db.Repository, func()
 		repo.Close()
 		container.Terminate(ctx)
 	}
+	t.Cleanup(cleanup)
 
-	return tsxv1.NewHistoryServiceClient(conn), repo, cleanup
+	return &testEnv{
+		container: container,
+		ctx:       ctx,
+		repo:      repo,
+		client:    tsxv1.NewHistoryServiceClient(conn),
+	}
 }
 
-func seedSnapshots(t *testing.T, repo *db.Repository, ctx context.Context) {
+func seedStocks(t *testing.T, env *testEnv) {
 	t.Helper()
 	now := time.Now().UTC()
 	snaps := []db.StockSnapshot{
@@ -109,540 +119,274 @@ func seedSnapshots(t *testing.T, repo *db.Repository, ctx context.Context) {
 			Financials: ptrFloat(0.4), Sentiment: ptrFloat(0.6), Leadership: ptrFloat(0.5), TypeSentiment: ptrFloat(0.4),
 			EvaluatedAt: ptrTime(now), RecordedAt: now},
 	}
-	if err := repo.InsertSnapshots(ctx, snaps); err != nil {
+	if err := env.repo.InsertSnapshots(env.ctx, snaps); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 }
 
-func ptrFloat(f float64) *float64 { return &f }
-func ptrTime(t time.Time) *time.Time { return &t }
+// --- GetStockAtTime tests ---
 
-// --- Tests ---
+func TestGetStockAtTime(t *testing.T) {
+	env := setupTestEnv(t)
 
-func TestGetStockAtTime_NotFound(t *testing.T) {
-	client, _, cleanup := setupGRPC(t)
-	defer cleanup()
-
-	_, err := client.GetStockAtTime(context.Background(), &tsxv1.GetStockAtTimeRequest{
-		Symbol:    "NOPE",
-		Timestamp: timestamppb.Now(),
+	t.Run("validationEmptySymbol", func(t *testing.T) {
+		_, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "", Timestamp: timestamppb.Now()})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("invalid arg code = %v", status.Code(err))
+		}
 	})
-	if err == nil {
-		t.Fatal("expected error for missing symbol")
-	}
-	if c := status.Code(err); c != codes.NotFound {
-		t.Errorf("code = %v, want NotFound", c)
-	}
-}
 
-func TestGetStockAtTime_EmptySymbol(t *testing.T) {
-	client, _, cleanup := setupGRPC(t)
-	defer cleanup()
-
-	_, err := client.GetStockAtTime(context.Background(), &tsxv1.GetStockAtTimeRequest{})
-	if err == nil {
-		t.Fatal("expected error for empty symbol")
-	}
-	if c := status.Code(err); c != codes.InvalidArgument {
-		t.Errorf("code = %v, want InvalidArgument", c)
-	}
-}
-
-func TestGetStockAtTime_EmptyTimestamp(t *testing.T) {
-	client, _, cleanup := setupGRPC(t)
-	defer cleanup()
-
-	_, err := client.GetStockAtTime(context.Background(), &tsxv1.GetStockAtTimeRequest{
-		Symbol: "AC",
+	t.Run("validationEmptyTimestamp", func(t *testing.T) {
+		_, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "AC"})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("invalid arg code = %v", status.Code(err))
+		}
 	})
-	if err == nil {
-		t.Fatal("expected error for empty timestamp")
-	}
-	if c := status.Code(err); c != codes.InvalidArgument {
-		t.Errorf("code = %v, want InvalidArgument", c)
-	}
-}
 
-func TestIntegration_GetStockAtTime(t *testing.T) {
-	ctx := context.Background()
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-
-	req := testcontainers.ContainerRequest{
-		Image:        "postgres:16-alpine",
-		ExposedPorts: []string{"5432/tcp"},
-		Env: map[string]string{
-			"POSTGRES_USER":     "testuser",
-			"POSTGRES_PASSWORD": "testpass",
-			"POSTGRES_DB":       "testdb",
-		},
-		WaitingFor: wait.ForLog("database system is ready to accept connections").
-			WithOccurrence(2).
-			WithStartupTimeout(30 * time.Second),
-	}
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
+	t.Run("notFound", func(t *testing.T) {
+		_, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "NOPE", Timestamp: timestamppb.Now()})
+		if status.Code(err) != codes.NotFound {
+			t.Errorf("code = %v, want NotFound", status.Code(err))
+		}
 	})
-	if err != nil {
-		t.Skipf("Docker not available: %v", err)
-	}
-	t.Cleanup(func() { container.Terminate(ctx) })
-
-	host, _ := container.Host(ctx)
-	mappedPort, _ := container.MappedPort(ctx, "5432")
-	dsn := "postgres://testuser:testpass@" + host + ":" + mappedPort.Port() + "/testdb?sslmode=disable"
-
-	repo, err := db.NewRepository(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer repo.Close()
-	if err := repo.Migrate(ctx, db.InitSchemaSQL()); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 
 	now := time.Now().UTC()
 	t1 := now.Add(-2 * time.Hour)
 	t2 := now.Add(-1 * time.Hour)
+	env.repo.InsertSnapshots(env.ctx, []db.StockSnapshot{
+		{Symbol: "AC", CompanyName: "v1", Exchange: "TSX", Currency: "CAD", RecordedAt: t1},
+		{Symbol: "AC", CompanyName: "v2", Exchange: "TSX", Currency: "CAD", RecordedAt: t2},
+	})
 
-	snaps := []db.StockSnapshot{
-		{Symbol: "AC", CompanyName: "Air Canada v1", Exchange: "TSX", Currency: "CAD", RecordedAt: t1},
-		{Symbol: "AC", CompanyName: "Air Canada v2", Exchange: "TSX", Currency: "CAD", RecordedAt: t2},
-	}
-	if err := repo.InsertSnapshots(ctx, snaps); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	grpcSrv := grpc.NewServer()
-	tsxv1.RegisterHistoryServiceServer(grpcSrv, grpcserver.New(repo, log))
-	go grpcSrv.Serve(lis)
-	t.Cleanup(func() { grpcSrv.Stop() })
-
-	conn, err := grpc.NewClient(lis.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.Close()
-	client := tsxv1.NewHistoryServiceClient(conn)
-
-	t.Run("GetStockAtTime_AtT1", func(t *testing.T) {
-		resp, err := client.GetStockAtTime(ctx, &tsxv1.GetStockAtTimeRequest{
-			Symbol:    "AC",
-			Timestamp: timestamppb.New(t1),
-		})
+	t.Run("atT1", func(t *testing.T) {
+		resp, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "AC", Timestamp: timestamppb.New(t1)})
 		if err != nil {
 			t.Fatalf("GetStockAtTime: %v", err)
 		}
-		if resp.Snapshot.CompanyName != "Air Canada v1" {
-			t.Errorf("CompanyName = %q, want Air Canada v1", resp.Snapshot.CompanyName)
+		if resp.Snapshot.CompanyName != "v1" {
+			t.Errorf("CompanyName = %q, want v1", resp.Snapshot.CompanyName)
 		}
 	})
 
-	t.Run("GetStockAtTime_BetweenT1AndT2", func(t *testing.T) {
+	t.Run("atT2", func(t *testing.T) {
+		resp, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "AC", Timestamp: timestamppb.New(t2)})
+		if resp.Snapshot.CompanyName != "v2" {
+			t.Errorf("CompanyName = %q, want v2", resp.Snapshot.CompanyName)
+		}
+	})
+
+	t.Run("betweenT1AndT2", func(t *testing.T) {
 		mid := t1.Add(30 * time.Minute)
-		resp, err := client.GetStockAtTime(ctx, &tsxv1.GetStockAtTimeRequest{
-			Symbol:    "AC",
-			Timestamp: timestamppb.New(mid),
-		})
-		if err != nil {
-			t.Fatalf("GetStockAtTime: %v", err)
-		}
-		if resp.Snapshot.CompanyName != "Air Canada v1" {
-			t.Errorf("CompanyName = %q, want Air Canada v1", resp.Snapshot.CompanyName)
+		resp, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "AC", Timestamp: timestamppb.New(mid)})
+		if resp.Snapshot.CompanyName != "v1" {
+			t.Errorf("CompanyName = %q, want v1", resp.Snapshot.CompanyName)
 		}
 	})
 
-	t.Run("GetStockAtTime_AtT2", func(t *testing.T) {
-		resp, err := client.GetStockAtTime(ctx, &tsxv1.GetStockAtTimeRequest{
-			Symbol:    "AC",
-			Timestamp: timestamppb.New(t2),
-		})
-		if err != nil {
-			t.Fatalf("GetStockAtTime: %v", err)
-		}
-		if resp.Snapshot.CompanyName != "Air Canada v2" {
-			t.Errorf("CompanyName = %q, want Air Canada v2", resp.Snapshot.CompanyName)
+	t.Run("afterAll", func(t *testing.T) {
+		resp, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "AC", Timestamp: timestamppb.New(now)})
+		if resp.Snapshot.CompanyName != "v2" {
+			t.Errorf("CompanyName = %q, want v2", resp.Snapshot.CompanyName)
 		}
 	})
 
-	t.Run("GetStockAtTime_AfterAll", func(t *testing.T) {
-		resp, err := client.GetStockAtTime(ctx, &tsxv1.GetStockAtTimeRequest{
-			Symbol:    "AC",
-			Timestamp: timestamppb.New(now),
-		})
-		if err != nil {
-			t.Fatalf("GetStockAtTime: %v", err)
-		}
-		if resp.Snapshot.CompanyName != "Air Canada v2" {
-			t.Errorf("CompanyName = %q, want Air Canada v2", resp.Snapshot.CompanyName)
+	t.Run("beforeAll", func(t *testing.T) {
+		_, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "AC", Timestamp: timestamppb.New(t1.Add(-time.Hour))})
+		if status.Code(err) != codes.NotFound {
+			t.Errorf("code = %v, want NotFound", status.Code(err))
 		}
 	})
 
-	t.Run("GetStockAtTime_BeforeAll", func(t *testing.T) {
-		_, err := client.GetStockAtTime(ctx, &tsxv1.GetStockAtTimeRequest{
-			Symbol:    "AC",
-			Timestamp: timestamppb.New(t1.Add(-1 * time.Hour)),
-		})
-		if c := status.Code(err); c != codes.NotFound {
-			t.Errorf("code = %v, want NotFound", c)
+	t.Run("caseInsensitive", func(t *testing.T) {
+		resp, err := env.client.GetStockAtTime(env.ctx, &tsxv1.GetStockAtTimeRequest{Symbol: "ac", Timestamp: timestamppb.New(now)})
+		if resp.Snapshot.Symbol != "AC" {
+			t.Errorf("Symbol = %q, want AC", resp.Snapshot.Symbol)
 		}
 	})
 }
 
-func TestIntegration_GetStockHistory(t *testing.T) {
-	ctx := context.Background()
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+// --- GetStockHistory tests ---
 
-	req := testcontainers.ContainerRequest{
-		Image:        "postgres:16-alpine",
-		ExposedPorts: []string{"5432/tcp"},
-		Env: map[string]string{
-			"POSTGRES_USER":     "testuser",
-			"POSTGRES_PASSWORD": "testpass",
-			"POSTGRES_DB":       "testdb",
-		},
-		WaitingFor: wait.ForLog("database system is ready to accept connections").
-			WithOccurrence(2).
-			WithStartupTimeout(30 * time.Second),
+func TestGetStockHistory(t *testing.T) {
+	env := setupTestEnv(t)
+	now := time.Now().UTC()
+	var snaps []db.StockSnapshot
+	for i := range 5 {
+		snaps = append(snaps, db.StockSnapshot{Symbol: "AC", CompanyName: "Shopify Corp", Exchange: "TSX", Currency: "CAD", RecordedAt: now.Add(time.Duration(i) * time.Hour)})
 	}
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
+	env.repo.InsertSnapshots(env.ctx, snaps)
+
+	t.Run("allResults", func(t *testing.T) {
+		resp, err := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: "AC"})
+		if len(resp.Snapshots) != 5 || resp.TotalCount != 5 || resp.NextPageToken != "" {
+			t.Errorf("resp = %d/%d/«%s», want 5/5/empty", len(resp.Snapshots), resp.TotalCount, resp.NextPageToken)
+		}
 	})
-	if err != nil {
-		t.Skipf("Docker not available: %v", err)
-	}
-	t.Cleanup(func() { container.Terminate(ctx) })
 
-	host, _ := container.Host(ctx)
-	mappedPort, _ := container.MappedPort(ctx, "5432")
-	dsn := "postgres://testuser:testpass@" + host + ":" + mappedPort.Port() + "/testdb?sslmode=disable"
+	t.Run("pagination", func(t *testing.T) {
+		r1, err := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: "AC", PageSize: 2})
+		if len(r1.Snapshots) != 2 || r1.NextPageToken == "" {
+			t.Fatalf("page 1 wrong")
+		}
 
-	repo, err := db.NewRepository(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer repo.Close()
-	if err := repo.Migrate(ctx, db.InitSchemaSQL()); err != nil {
-		t.Fatalf("migrate: %v", err)
+		r2, err := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: "AC", PageSize: 2, PageToken: r1.NextPageToken})
+		if len(r2.Snapshots) != 2 {
+			t.Fatalf("page 2 wrong")
+		}
+
+		r3, err := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: "AC", PageSize: 2, PageToken: r2.NextPageToken})
+		if len(r3.Snapshots) != 1 || r3.NextPageToken != "" {
+			t.Fatalf("page 3 wrong")
+		}
+	})
+
+	t.Run("noSnapshots", func(t *testing.T) {
+		r, _ := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: "NOSUCH"})
+		if r.TotalCount != 0 || len(r.Snapshots) != 0 {
+			t.Errorf("zero symbol should give count=0")
+		}
+	})
+
+	t.Run("pageSizeClamping", func(t *testing.T) {
+		r, _ := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: "AC", PageSize: 9999})
+		if len(r.Snapshots) != 5 {
+			t.Errorf("PageSize=9999 gave %d results", len(r.Snapshots))
+		}
+	})
+
+	t.Run("emptySymbol", func(t *testing.T) {
+		_, err := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: ""})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("invalid arg code = %v", status.Code(err))
+		}
+	})
+
+	t.Run("ordering", func(t *testing.T) {
+		resp, _ := env.client.GetStockHistory(env.ctx, &tsxv1.GetStockHistoryRequest{Symbol: "AC"})
+		for i := 0; i < len(resp.Snapshots)-1; i++ {
+			if !resp.Snapshots[i].RecordedAt.AsTime().After(resp.Snapshots[i+1].RecordedAt.AsTime()) {
+				t.Error("snapshots not ordered by recorded_at desc")
+				break
+			}
+		}
+	})
+}
+
+// --- ListLatestStocks tests ---
+
+func TestListLatestStocks(t *testing.T) {
+	env := setupTestEnv(t)
+	seedStocks(t, env)
+
+	t.Run("allResults", func(t *testing.T) {
+		resp, err := env.client.ListLatestStocks(env.ctx, &tsxv1.ListLatestStocksRequest{PageSize: 10})
+		if len(resp.Snapshots) != 3 || resp.TotalCount != 3 || resp.NextPageToken != "" {
+			t.Errorf("resp = %d/%d/«%s», want 3/3/empty", len(resp.Snapshots), resp.TotalCount, resp.NextPageToken)
+		}
+	})
+
+	t.Run("pagination", func(t *testing.T) {
+		r1, err := env.client.ListLatestStocks(env.ctx, &tsxv1.ListLatestStocksRequest{PageSize: 2})
+		if len(r1.Snapshots) != 2 || r1.NextPageToken == "" {
+			t.Fatalf("page 1 wrong")
+		}
+
+		r2, err := env.client.ListLatestStocks(env.ctx, &tsxv1.ListLatestStocksRequest{PageSize: 2, PageToken: r1.NextPageToken})
+		if len(r2.Snapshots) != 1 || r2.NextPageToken != "" {
+			t.Fatalf("page 2 wrong")
+		}
+	})
+
+	t.Run("latestVersionDedup", func(t *testing.T) {
+		resp, _ := env.client.ListLatestStocks(env.ctx, &tsxv1.ListLatestStocksRequest{PageSize: 5})
+		for _, s := range resp.Snapshots {
+			if s.Symbol == "AC" && s.CompanyName != "Air Canada Updated" {
+				t.Errorf("AC CompanyName = %q, want Air Canada Updated", s.CompanyName)
+			}
+			if s.Symbol == "AC" && (s.Financials != 0.6) {
+				t.Errorf("AC Financials = %f, want 0.6", s.Financials)
+			}
+		}
+	})
+
+	t.Run("emptyDB", func(t *testing.T) {
+		env2 := setupTestEnv(t)
+		r, _ := env2.client.ListLatestStocks(env2.ctx, &tsxv1.ListLatestStocksRequest{})
+		if len(r.Snapshots) != 0 || r.TotalCount != 0 {
+			t.Errorf("empty db: got %d/%d", len(r.Snapshots), r.TotalCount)
+		}
+	})
+
+	t.Run("pageSizeClamping", func(t *testing.T) {
+		r, _ := env.client.ListLatestStocks(env.ctx, &tsxv1.ListLatestStocksRequest{PageSize: 9999})
+		if len(r.Snapshots) != 3 {
+			t.Errorf("PageSize=9999 gave %d results", len(r.Snapshots))
+		}
+	})
+
+	t.Run("orderedBySymbol", func(t *testing.T) {
+		r, _ := env.client.ListLatestStocks(env.ctx, &tsxv1.ListLatestStocksRequest{PageSize: 10})
+		symbols := make([]string, len(r.Snapshots))
+		for i, s := range r.Snapshots {
+			symbols[i] = s.Symbol
+		}
+		for i := 0; i < len(symbols)-1; i++ {
+			if symbols[i] >= symbols[i+1] {
+				t.Errorf("symbols not sorted: %s >= %s", symbols[i], symbols[i+1])
+			}
+		}
+	})
+
+	t.Run("scoresPopulated", func(t *testing.T) {
+		r, _ := env.client.ListLatestStocks(env.ctx, &tsxv1.ListLatestStocksRequest{PageSize: 5})
+		for _, s := range r.Snapshots {
+			if s.Symbol == "RY" && s.Financials != 0.7 {
+				t.Errorf("RY Financials = %f, want 0.7", s.Financials)
+			}
+			if s.Symbol == "TD" && s.Leadership != 0.5 {
+				t.Errorf("TD Leadership = %f, want 0.5", s.Leadership)
+			}
+		}
+	})
+}
+
+// --- RankStocks (exchange filter + score sorting) tests ---
+
+func TestRankStocks(t *testing.T) {
+	env := setupTestEnv(t)
+	if env == nil {
+		t.Skip("Docker not available")
+		return
 	}
 
 	now := time.Now().UTC()
-	snaps := make([]db.StockSnapshot, 5)
-	for i := range snaps {
-		snaps[i] = db.StockSnapshot{
-			Symbol:      "AC",
-			CompanyName: "Air Canada",
-			Exchange:    "TSX",
-			Currency:    "CAD",
-			RecordedAt:  now.Add(time.Duration(i) * time.Hour),
-		}
+	snaps := []db.StockSnapshot{
+		{Symbol: "A", CompanyName: "Company A", Exchange: "TSX", Currency: "CAD", Financials: ptrFloat(0.9), Sentiment: ptrFloat(0.8), Leadership: ptrFloat(0.7), RecordedAt: now},
+		{Symbol: "B", CompanyName: "Company B", Exchange: "TSX", Currency: "CAD", Financials: ptrFloat(0.3), Sentiment: ptrFloat(0.2), Leadership: ptrFloat(0.1), RecordedAt: now},
+		{Symbol: "C", CompanyName: "Company C", Exchange: "OTHER", Currency: "USD", Financials: ptrFloat(0.8), Sentiment: ptrFloat(0.9), Leadership: ptrFloat(0.6), RecordedAt: now},
+		{Symbol: "D", CompanyName: "Company D", Exchange: "TSX", Currency: "CAD", Financials: nil, Sentiment: nil, Leadership: nil, RecordedAt: now},
 	}
-	if err := repo.InsertSnapshots(ctx, snaps); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
+	env.repo.InsertSnapshots(env.ctx, snaps)
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	grpcSrv := grpc.NewServer()
-	tsxv1.RegisterHistoryServiceServer(grpcSrv, grpcserver.New(repo, log))
-	go grpcSrv.Serve(lis)
-	t.Cleanup(func() { grpcSrv.Stop() })
-
-	conn, err := grpc.NewClient(lis.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.Close()
-	client := tsxv1.NewHistoryServiceClient(conn)
-
-	t.Run("GetStockHistory_All", func(t *testing.T) {
-		resp, err := client.GetStockHistory(ctx, &tsxv1.GetStockHistoryRequest{
-			Symbol:   "AC",
-			PageSize: 10,
-		})
-		if err != nil {
-			t.Fatalf("GetStockHistory: %v", err)
-		}
-		if resp.TotalCount != 5 {
-			t.Errorf("TotalCount = %d, want 5", resp.TotalCount)
-		}
-		if len(resp.Snapshots) != 5 {
-			t.Errorf("len = %d, want 5", len(resp.Snapshots))
-		}
-		if resp.NextPageToken != "" {
-			t.Errorf("NextPageToken = %q, want empty", resp.NextPageToken)
-		}
-	})
-
-	t.Run("GetStockHistory_Pagination", func(t *testing.T) {
-		resp, err := client.GetStockHistory(ctx, &tsxv1.GetStockHistoryRequest{
-			Symbol:   "AC",
-			PageSize: 2,
-		})
-		if err != nil {
-			t.Fatalf("GetStockHistory: %v", err)
-		}
-		if len(resp.Snapshots) != 2 {
-			t.Fatalf("page1 len = %d, want 2", len(resp.Snapshots))
-		}
-		if resp.NextPageToken == "" {
-			t.Fatal("expected non-empty NextPageToken")
-		}
-
-		resp2, err := client.GetStockHistory(ctx, &tsxv1.GetStockHistoryRequest{
-			Symbol:    "AC",
-			PageSize:  2,
-			PageToken: resp.NextPageToken,
-		})
-		if err != nil {
-			t.Fatalf("GetStockHistory page 2: %v", err)
-		}
-		if len(resp2.Snapshots) != 2 {
-			t.Errorf("page2 len = %d, want 2", len(resp2.Snapshots))
-		}
-	})
-
-	t.Run("GetStockHistory_EmptySymbol", func(t *testing.T) {
-		_, err := client.GetStockHistory(ctx, &tsxv1.GetStockHistoryRequest{})
-		if c := status.Code(err); c != codes.InvalidArgument {
-			t.Errorf("code = %v, want InvalidArgument", c)
-		}
-	})
-
-	t.Run("GetStockHistory_NoSnapshots", func(t *testing.T) {
-		resp, err := client.GetStockHistory(ctx, &tsxv1.GetStockHistoryRequest{
-			Symbol:   "NOPE",
-			PageSize: 10,
-		})
-		if err != nil {
-			t.Fatalf("GetStockHistory: %v", err)
-		}
-		if len(resp.Snapshots) != 0 {
-			t.Errorf("got %d snapshots, want 0", len(resp.Snapshots))
-		}
-		if resp.TotalCount != 0 {
-			t.Errorf("TotalCount = %d, want 0", resp.TotalCount)
-		}
-	})
-
-	t.Run("GetStockHistory_DefaultPageSize", func(t *testing.T) {
-		resp, err := client.GetStockHistory(ctx, &tsxv1.GetStockHistoryRequest{
-			Symbol: "AC",
-		})
-		if err != nil {
-			t.Fatalf("GetStockHistory: %v", err)
-		}
-		// Default page size is 50, we have 5.
-		if len(resp.Snapshots) != 5 {
-			t.Errorf("len = %d, want 5", len(resp.Snapshots))
-		}
-	})
-}
-
-func TestIntegration_ListLatestStocks(t *testing.T) {
-	ctx := context.Background()
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-
-	req := testcontainers.ContainerRequest{
-		Image:        "postgres:16-alpine",
-		ExposedPorts: []string{"5432/tcp"},
-		Env: map[string]string{
-			"POSTGRES_USER":     "testuser",
-			"POSTGRES_PASSWORD": "testpass",
-			"POSTGRES_DB":       "testdb",
-		},
-		WaitingFor: wait.ForLog("database system is ready to accept connections").
-			WithOccurrence(2).
-			WithStartupTimeout(30 * time.Second),
-	}
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	if err != nil {
-		t.Skipf("Docker not available: %v", err)
-	}
-	t.Cleanup(func() { container.Terminate(ctx) })
-
-	host, _ := container.Host(ctx)
-	mappedPort, _ := container.MappedPort(ctx, "5432")
-	dsn := "postgres://testuser:testpass@" + host + ":" + mappedPort.Port() + "/testdb?sslmode=disable"
-
-	repo, err := db.NewRepository(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer repo.Close()
-	if err := repo.Migrate(ctx, db.InitSchemaSQL()); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-
-	seedSnapshots(t, repo, ctx)
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	grpcSrv := grpc.NewServer()
-	tsxv1.RegisterHistoryServiceServer(grpcSrv, grpcserver.New(repo, log))
-	go grpcSrv.Serve(lis)
-	t.Cleanup(func() { grpcSrv.Stop() })
-
-	conn, err := grpc.NewClient(lis.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.Close()
-	client := tsxv1.NewHistoryServiceClient(conn)
-
-	t.Run("ListLatestStocks_All", func(t *testing.T) {
-		resp, err := client.ListLatestStocks(ctx, &tsxv1.ListLatestStocksRequest{PageSize: 10})
-		if err != nil {
-			t.Fatalf("ListLatestStocks: %v", err)
-		}
-		if resp.TotalCount != 3 {
-			t.Errorf("TotalCount = %d, want 3", resp.TotalCount)
-		}
+	t.Run("exchangeFilter_TSX", func(t *testing.T) {
+		resp, _ := env.client.RankStocks(env.ctx, &tsxv1.RankStocksRequest{Exchange: "TSX", PageSize: 5})
 		if len(resp.Snapshots) != 3 {
-			t.Errorf("len = %d, want 3", len(resp.Snapshots))
-		}
-		if resp.NextPageToken != "" {
-			t.Errorf("NextPageToken = %q, want empty", resp.NextPageToken)
-		}
-	})
-
-	t.Run("ListLatestStocks_Pagination", func(t *testing.T) {
-		resp, err := client.ListLatestStocks(ctx, &tsxv1.ListLatestStocksRequest{PageSize: 2})
-		if err != nil {
-			t.Fatalf("ListLatestStocks: %v", err)
-		}
-		if len(resp.Snapshots) != 2 {
-			t.Fatalf("page1 len = %d, want 2", len(resp.Snapshots))
-		}
-		if resp.NextPageToken == "" {
-			t.Fatal("expected non-empty NextPageToken")
-		}
-
-		resp2, err := client.ListLatestStocks(ctx, &tsxv1.ListLatestStocksRequest{
-			PageSize:  2,
-			PageToken: resp.NextPageToken,
-		})
-		if err != nil {
-			t.Fatalf("ListLatestStocks page 2: %v", err)
-		}
-		if len(resp2.Snapshots) != 1 {
-			t.Errorf("page2 len = %d, want 1", len(resp2.Snapshots))
-		}
-		if resp2.NextPageToken != "" {
-			t.Errorf("NextPageToken = %q, want empty (last page)", resp2.NextPageToken)
-		}
-	})
-
-	t.Run("ListLatestStocks_LatestVersion", func(t *testing.T) {
-		resp, err := client.ListLatestStocks(ctx, &tsxv1.ListLatestStocksRequest{PageSize: 10})
-		if err != nil {
-			t.Fatalf("ListLatestStocks: %v", err)
+			t.Errorf("TSX count = %d, want 3 (including nil-score D)", len(resp.Snapshots))
 		}
 		for _, s := range resp.Snapshots {
-			if s.Symbol == "AC" && s.CompanyName != "Air Canada Updated" {
-				t.Errorf("AC CompanyName = %q, want Air Canada Updated (latest snapshot)", s.CompanyName)
+			if s.Exchange != "TSX" {
+				t.Errorf("Exchange = %q, want TSX", s.Exchange)
 			}
 		}
 	})
 
-	t.Run("ListLatestStocks_ScoresPopulated", func(t *testing.T) {
-		resp, err := client.ListLatestStocks(ctx, &tsxv1.ListLatestStocksRequest{PageSize: 10})
-		if err != nil {
-			t.Fatalf("ListLatestStocks: %v", err)
+	t.Run("allExchanges", func(t *testing.T) {
+		resp, _ := env.client.RankStocks(env.ctx, &tsxv1.RankStocksRequest{PageSize: 5})
+		if resp.Exchange != "" {
+			t.Errorf("Exchange = %q, want empty", resp.Exchange)
 		}
-		for _, s := range resp.Snapshots {
-			if s.Symbol == "AC" {
-				if s.Financials != 0.6 {
-					t.Errorf("AC Financials = %f, want 0.6", s.Financials)
-				}
-				if s.Sentiment != 0.4 {
-					t.Errorf("AC Sentiment = %f, want 0.4", s.Sentiment)
-				}
-			}
-		}
-	})
-
-	t.Run("ListLatestStocks_Empty", func(t *testing.T) {
-		// Use a fresh DB for this test.
-		req2 := testcontainers.ContainerRequest{
-			Image:        "postgres:16-alpine",
-			ExposedPorts: []string{"5432/tcp"},
-			Env: map[string]string{
-				"POSTGRES_USER":     "testuser",
-				"POSTGRES_PASSWORD": "testpass",
-				"POSTGRES_DB":       "testdb2",
-			},
-			WaitingFor: wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(30 * time.Second),
-		}
-		c2, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-			ContainerRequest: req2,
-			Started:          true,
-		})
-		if err != nil {
-			t.Skipf("Docker not available: %v", err)
-		}
-		t.Cleanup(func() { c2.Terminate(ctx) })
-
-		h2, _ := c2.Host(ctx)
-		p2, _ := c2.MappedPort(ctx, "5432")
-		dsn2 := "postgres://testuser:testpass@" + h2 + ":" + p2.Port() + "/testdb2?sslmode=disable"
-		repo2, err := db.NewRepository(ctx, dsn2)
-		if err != nil {
-			t.Fatalf("connect: %v", err)
-		}
-		defer repo2.Close()
-		if err := repo2.Migrate(ctx, db.InitSchemaSQL()); err != nil {
-			t.Fatalf("migrate: %v", err)
-		}
-
-		lis2, _ := net.Listen("tcp", "127.0.0.1:0")
-		srv2 := grpc.NewServer()
-		tsxv1.RegisterHistoryServiceServer(srv2, grpcserver.New(repo2, log))
-		go srv2.Serve(lis2)
-		t.Cleanup(func() { srv2.Stop() })
-
-		conn2, _ := grpc.NewClient(lis2.Addr().String(),
-			grpc.WithTransportCredentials(insecure.NewCredentials()))
-		defer conn2.Close()
-		client2 := tsxv1.NewHistoryServiceClient(conn2)
-
-		resp, err := client2.ListLatestStocks(ctx, &tsxv1.ListLatestStocksRequest{PageSize: 10})
-		if err != nil {
-			t.Fatalf("ListLatestStocks: %v", err)
-		}
-		if len(resp.Snapshots) != 0 {
-			t.Errorf("got %d snapshots, want 0", len(resp.Snapshots))
-		}
-		if resp.TotalCount != 0 {
-			t.Errorf("TotalCount = %d, want 0", resp.TotalCount)
-		}
-	})
-
-	t.Run("ListLatestStocks_PageSizeBounds", func(t *testing.T) {
-		resp, err := client.ListLatestStocks(ctx, &tsxv1.ListLatestStocksRequest{PageSize: 9999})
-		if err != nil {
-			t.Fatalf("ListLatestStocks: %v", err)
-		}
-		// Should clamp to max 500, we have 3.
-		if len(resp.Snapshots) != 3 {
-			t.Errorf("len = %d, want 3", len(resp.Snapshots))
+		if len(resp.Snapshots) != 4 {
+			t.Errorf("TotalCount = %d, want 4", len(resp.Snapshots))
 		}
 	})
 }

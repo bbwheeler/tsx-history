@@ -1,11 +1,12 @@
 // Package syncer runs a background loop that keeps stock history
-// snapshots up to date by fetching data from tsx-tracker and
-// tsx-evaluator.
+// snapshots up to date by fetching data from the tracker and
+// evaluator services.
 package syncer
 
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/example/tsx-history/internal/config"
@@ -211,22 +212,22 @@ func (s *Syncer) pruneDelisted(ctx context.Context, currentCompanies map[string]
 	}
 	current := make(map[string]struct{}, len(currentCompanies))
 	for sym := range currentCompanies {
-		current[sym] = struct{}{}
+		current[strings.ToUpper(sym)] = struct{}{}
 	}
 	var toDelete []string
 	for _, sym := range tracked {
-		if _, ok := current[sym]; !ok {
+		if _, ok := current[strings.ToUpper(sym)]; !ok {
 			toDelete = append(toDelete, sym)
 		}
 	}
 	if len(toDelete) == 0 {
 		return nil
 	}
-	deleted, err := s.repo.DeleteBySymbols(ctx, toDelete)
+	deletedCount, err := s.repo.DeleteBySymbols(ctx, toDelete)
 	if err != nil {
 		return err
 	}
-	s.log.Info("pruned delisted symbols", "count", deleted)
+	s.log.Info("pruned delisted symbols", "count", deletedCount)
 	return nil
 }
 

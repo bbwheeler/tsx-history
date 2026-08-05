@@ -21,9 +21,10 @@ const (
 )
 
 type Server struct {
-	tsxv1.UnimplementedHistoryServiceServer
-	repo *db.Repository
-	log  *slog.Logger
+    tsxv1.UnimplementedHistoryServiceServer
+    repo *db.Repository
+    log  *slog.Logger
+    maxResults int
 }
 
 func New(repo *db.Repository, log *slog.Logger) *Server {
